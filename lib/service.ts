@@ -38,6 +38,20 @@ const VERIFY_TTL_MS = 10 * 60 * 1000;
 export const TASK_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "WAITING", "COMPLETED", "DEFERRED"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
 
+/** HubSpot's legal-basis values; required only when the portal has data privacy (GDPR) settings on. */
+export const LEGAL_BASES = [
+  "LEGITIMATE_INTEREST_PQL",
+  "LEGITIMATE_INTEREST_CLIENT",
+  "LEGITIMATE_INTEREST_OTHER",
+  "PERFORMANCE_OF_CONTRACT",
+  "CONSENT_WITH_NOTICE",
+  "NON_GDPR",
+  "PROCESS_AND_STORE",
+] as const;
+export type LegalBasis = (typeof LEGAL_BASES)[number];
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export interface OptionInput {
   label: string;
   value: string;
@@ -428,6 +442,112 @@ export class Service {
       const after = await hs.update("tasks", id, props);
       const changes = Object.keys(props).map((k) => ({ property: k, before: before.properties?.[k] ?? null, after: after.properties?.[k] ?? props[k] }));
       return { updated: true, taskId: id, changes, objectType: "tasks", recordId: id };
+    });
+  }
+
+  // ─── email subscriptions ───────────────────────────────────────────────────
+
+  /** Finds the portal's contact for an email; refuses when there is none (catches typos and wrong portals). */
+  private async requireContactByEmail(hs: HubSpotClient, p: ResolvedPortal, email: string) {
+    const clean = email.trim();
+    if (!EMAIL_RE.test(clean)) throw new GuardrailError("That is not a valid email address.");
+    const r = await hs.search("contacts", { filterGroups: [{ filters: [{ propertyName: "email", operator: "EQ", value: clean }] }], properties: ["email"], limit: 1 });
+    if (!r.results.length)
+      throw new GuardrailError(`No contact with that email exists in ${portalTag(p)}. Check the address and the portal; subscriptions are only changed for this portal's own contacts.`);
+    return { email: clean, contactId: String(r.results[0].id) };
+  }
+
+  /** Turns HubSpot's missing-scope answer into a plain instruction. */
+  private scopeHint(e: unknown, p: ResolvedPortal, scope: string): never {
+    if (e instanceof HubSpotError && (e.status === 401 || e.status === 403))
+      throw new HubSpotError(
+        `${e.message}. The ${p.label} app token probably lacks the ${scope} scope: add it to the "Claude Multi-Portal Connector" app in that portal (Settings → Integrations → Private Apps), then retry.`,
+        e.status,
+        e.body,
+      );
+    throw e;
+  }
+
+  /** Read-only: the contact's email subscription types and their status. */
+  async getEmailSubscriptions(key: string, email: string) {
+    const { p, v, hs } = await this.open(key);
+    const c = await this.requireContactByEmail(hs, p, email);
+    let defs, statuses;
+    try {
+      [defs, statuses] = await Promise.all([hs.subscriptionDefinitions(), hs.subscriptionStatuses(c.email)]);
+    } catch (e) {
+      this.scopeHint(e, p, "communication_preferences.read");
+    }
+    const byId = new Map(statuses.results.map((s) => [String(s.subscriptionId), s]));
+    return {
+      tag: portalTag(p),
+      contactId: c.contactId,
+      url: this.recordUrl(v, "contacts", c.contactId),
+      subscriptions: defs.results
+        .filter((d) => !d.communicationMethod || d.communicationMethod.toUpperCase() === "EMAIL")
+        .map((d) => {
+          const s = byId.get(String(d.id));
+          return {
+            id: String(d.id),
+            name: d.name,
+            status: s?.status ?? "NOT_SPECIFIED",
+            ...(s?.timestamp ? { since: s.timestamp } : {}),
+            ...(s?.source ? { source: s.source } : {}),
+            ...(s?.legalBasisExplanation ? { reason: s.legalBasisExplanation } : {}),
+          };
+        }),
+    };
+  }
+
+  /**
+   * Opts a contact OUT of one email subscription type, or out of all email.
+   * Unsubscribe only: there is no way to subscribe someone through this
+   * connector. HubSpot records the change, with its date and the explanation,
+   * in the contact's subscription history.
+   */
+  unsubscribeEmail(
+    key: string,
+    confirm: string | undefined,
+    opts: { email: string; subscription: string; explanation: string; legalBasis?: LegalBasis },
+    ctx: Ctx = {},
+  ) {
+    return this.write(key, confirm, "unsubscribe_email", ctx, async ({ p, v, hs }) => {
+      const explanation = opts.explanation.trim();
+      if (!explanation) throw new GuardrailError("Give an explanation (for example the date and the person's words), so the opt-out record says why.");
+      assertNotBlocked(p, [opts.email]);
+      const c = await this.requireContactByEmail(hs, p, opts.email);
+      const base = { contactId: c.contactId, url: this.recordUrl(v, "contacts", c.contactId), objectType: "contacts", recordId: c.contactId };
+      const want = opts.subscription.trim();
+
+      try {
+        if (want.toLowerCase() === "all") {
+          const r = await hs.unsubscribeAll(c.email);
+          return { unsubscribed: true, scope: "all email", affected: (r?.results ?? []).map((s) => String(s.subscriptionId)), ...base };
+        }
+
+        const defs = (await hs.subscriptionDefinitions()).results.filter((d) => !d.communicationMethod || d.communicationMethod.toUpperCase() === "EMAIL");
+        const def = /^\d+$/.test(want) ? defs.find((d) => String(d.id) === want) : defs.find((d) => d.name.trim().toLowerCase() === want.toLowerCase());
+        if (!def)
+          throw new GuardrailError(`No email subscription type "${want}" in ${portalTag(p)}. Available: ${defs.map((d) => `"${d.name}" (${d.id})`).join(", ") || "none"}; or use "all".`);
+
+        const current = (await hs.subscriptionStatuses(c.email)).results.find((s) => String(s.subscriptionId) === String(def.id));
+        if (current?.status === "UNSUBSCRIBED")
+          return { unsubscribed: true, changed: false, message: "Already unsubscribed; nothing changed.", subscription: { id: String(def.id), name: def.name }, since: current.timestamp, ...base };
+
+        const after = await hs.unsubscribeOne(c.email, String(def.id), explanation, opts.legalBasis);
+        return {
+          unsubscribed: true,
+          changed: true,
+          subscription: { id: String(def.id), name: def.name },
+          before: current?.status ?? "NOT_SPECIFIED",
+          after: after?.status ?? "UNSUBSCRIBED",
+          ...(after?.timestamp ? { at: after.timestamp } : {}),
+          ...base,
+        };
+      } catch (e) {
+        if (e instanceof GuardrailError) throw e;
+        this.scopeHint(e, p, "communication_preferences.write");
+      }
     });
   }
 

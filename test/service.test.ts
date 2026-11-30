@@ -21,6 +21,9 @@ function fakeHubSpot(portals: Record<string, string>) {
     return propStores.get(k)!;
   };
   const scopeless = new Set<string>(); // hubs whose app lacks the schema write scope
+  const subDefs = new Map<string, any[]>(); // hubId -> subscription definitions
+  const subStatus = new Map<string, Map<string, any>>(); // `${hub}:${email}` -> subscriptionId -> status
+  const noPrefScope = new Set<string>(); // hubs whose app lacks communication_preferences scopes
   const store = (hub: string, type: string) => {
     if (!stores.has(hub)) stores.set(hub, new Map());
     const s = stores.get(hub)!;
@@ -87,9 +90,29 @@ function fakeHubSpot(portals: Record<string, string>) {
         .map((a) => ({ toObjectId: a.from === toType ? a.fromId : a.toId }));
       return json(200, { results });
     }
+    // /communication-preferences/v4/...
+    if (parts[0] === "communication-preferences" && parts[1] === "v4") {
+      if (noPrefScope.has(hub)) return json(403, { message: "This app hasn't been granted all required scopes to make this call." });
+      if (parts[2] === "definitions") return json(200, { status: "COMPLETE", results: subDefs.get(hub) ?? [] });
+      if (parts[2] === "statuses") {
+        const email = decodeURIComponent(parts[3]).toLowerCase();
+        if (!subStatus.has(`${hub}:${email}`)) subStatus.set(`${hub}:${email}`, new Map());
+        const st = subStatus.get(`${hub}:${email}`)!;
+        const list = () => [...st.values()];
+        if (method === "GET") return json(200, { status: "SUCCESS", results: list() });
+        if (parts[4] === "unsubscribe-all") {
+          for (const d of subDefs.get(hub) ?? []) st.set(String(d.id), { subscriptionId: d.id, status: "UNSUBSCRIBED", source: "Public API", timestamp: "2026-11-30T22:00:00Z" });
+          return json(200, { results: list() });
+        }
+        if (body.statusState !== "UNSUBSCRIBED" || body.channel !== "EMAIL") return json(400, { message: "unexpected body" });
+        const s = { subscriptionId: body.subscriptionId, status: "UNSUBSCRIBED", source: "Public API", legalBasisExplanation: body.legalBasisExplanation, timestamp: "2026-11-30T22:00:00Z" };
+        st.set(String(body.subscriptionId), s);
+        return json(200, s);
+      }
+    }
     return json(404, { message: `unhandled ${method} ${u.pathname}` });
   };
-  return { fetchImpl: fetchImpl as typeof fetch, store, calls, assoc, props, scopeless };
+  return { fetchImpl: fetchImpl as typeof fetch, store, calls, assoc, props, scopeless, subDefs, subStatus, noPrefScope };
 }
 
 const ENV = {
@@ -356,5 +379,95 @@ describe("update_task", () => {
     hs.assoc.push({ hub: "246454273", from: "tasks", fromId: "77", to: "contacts", toId: "55" });
     await expect(svc.updateTask("newdawn", "newdawn", "77", { status: "COMPLETED" })).rejects.toThrow(/blocked/);
     expect(hs.store("246454273", "tasks").get("77")!.properties.hs_task_status).toBe("NOT_STARTED");
+  });
+});
+
+describe("email subscriptions", () => {
+  const DEFS = [
+    { id: 2794606146, name: "Marketing Information", communicationMethod: "EMAIL" },
+    { id: 2794606149, name: "One to One", communicationMethod: "EMAIL" },
+    { id: 4103865175, name: "The Quality Trace", communicationMethod: "EMAIL" },
+  ];
+  const seed = async (hub = "222", portal = "sqg", email = "pat@prospect.com") => {
+    hs.subDefs.set(hub, DEFS);
+    return svc.createRecord(portal, portal, "contacts", { email, firstname: "Pat" });
+  };
+  const posts = () => hs.calls.filter((c) => c.method === "POST" && c.path.startsWith("/communication-preferences")).length;
+
+  it("lists subscription types with their status", async () => {
+    await seed();
+    const r = await svc.getEmailSubscriptions("sqg", "pat@prospect.com");
+    expect(r.tag).toBe("[portal: sqg — Software Quality Guru]");
+    expect(r.subscriptions.map((s) => [s.name, s.status])).toEqual([
+      ["Marketing Information", "NOT_SPECIFIED"],
+      ["One to One", "NOT_SPECIFIED"],
+      ["The Quality Trace", "NOT_SPECIFIED"],
+    ]);
+  });
+
+  it("opts a contact out of One to One by name, records the reason, and is idempotent", async () => {
+    await seed();
+    const r: any = await svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "one to one", explanation: "Replied 'no thanks' on 2026-11-30" });
+    expect(r).toMatchObject({ unsubscribed: true, changed: true, before: "NOT_SPECIFIED", after: "UNSUBSCRIBED", subscription: { id: "2794606149", name: "One to One" } });
+    const st = hs.subStatus.get("222:pat@prospect.com")!.get("2794606149");
+    expect(st).toMatchObject({ status: "UNSUBSCRIBED", legalBasisExplanation: "Replied 'no thanks' on 2026-11-30" });
+    expect(hs.subStatus.get("222:pat@prospect.com")!.has("2794606146")).toBe(false);
+
+    const n = posts();
+    const again: any = await svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "2794606149", explanation: "repeat" });
+    expect(again).toMatchObject({ changed: false });
+    expect(posts()).toBe(n);
+
+    const after = await svc.getEmailSubscriptions("sqg", "pat@prospect.com");
+    expect(after.subscriptions.find((s) => s.name === "One to One")).toMatchObject({ status: "UNSUBSCRIBED", reason: "Replied 'no thanks' on 2026-11-30" });
+  });
+
+  it("opts out of all email", async () => {
+    await seed();
+    const r: any = await svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "all", explanation: "Asked to be removed" });
+    expect(r).toMatchObject({ unsubscribed: true, scope: "all email" });
+    expect(r.affected).toHaveLength(3);
+    expect(hs.calls.some((c) => c.path.endsWith("/unsubscribe-all"))).toBe(true);
+  });
+
+  it("refuses bad input without calling the subscription API", async () => {
+    await seed();
+    await expect(svc.unsubscribeEmail("sqg", "newdawn", { email: "pat@prospect.com", subscription: "all", explanation: "x" })).rejects.toThrow(/confirm_portal/);
+    await expect(svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "all", explanation: "  " })).rejects.toThrow(/explanation/);
+    await expect(svc.unsubscribeEmail("sqg", "sqg", { email: "nobody@prospect.com", subscription: "all", explanation: "x" })).rejects.toThrow(/No contact/);
+    await expect(svc.unsubscribeEmail("sqg", "sqg", { email: "not-an-email", subscription: "all", explanation: "x" })).rejects.toThrow(/valid email/);
+    expect(posts()).toBe(0);
+    await expect(svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "Weekly Deals", explanation: "x" })).rejects.toThrow(/No email subscription type "Weekly Deals".*One to One/);
+    expect(posts()).toBe(0);
+  });
+
+  it("only touches the named portal's contact", async () => {
+    await seed("222", "sqg");
+    hs.subDefs.set("246454273", DEFS);
+    await expect(svc.unsubscribeEmail("newdawn", "newdawn", { email: "pat@prospect.com", subscription: "all", explanation: "x" })).rejects.toThrow(/No contact/);
+    expect(posts()).toBe(0);
+  });
+
+  it("refuses blocked-domain addresses in portals that block them", async () => {
+    hs.subDefs.set("246454273", DEFS);
+    await expect(svc.unsubscribeEmail("newdawn", "newdawn", { email: "someone@hologic.com", subscription: "all", explanation: "x" })).rejects.toThrow(/blocked/);
+  });
+
+  it("explains a missing communication_preferences scope", async () => {
+    await seed();
+    hs.noPrefScope.add("222");
+    await expect(svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "One to One", explanation: "x" })).rejects.toThrow(/communication_preferences\.write/);
+    await expect(svc.getEmailSubscriptions("sqg", "pat@prospect.com")).rejects.toThrow(/communication_preferences\.read/);
+  });
+
+  it("keeps email addresses out of the audit log", async () => {
+    await seed();
+    const log = vi.mocked(console.log);
+    log.mockClear();
+    await svc.unsubscribeEmail("sqg", "sqg", { email: "pat@prospect.com", subscription: "One to One", explanation: "no thanks" });
+    await svc.unsubscribeEmail("sqg", "sqg", { email: "ghost@prospect.com", subscription: "One to One", explanation: "no thanks" }).catch(() => {});
+    const lines = log.mock.calls.map((c) => String(c[0])).join("\n");
+    expect(lines).toContain('"tool":"unsubscribe_email"');
+    expect(lines).not.toContain("@prospect.com");
   });
 });
