@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { HubSpotError } from "./hubspot";
 import { GuardrailError, PORTAL_KEYS, PORTALS } from "./portals";
-import { ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
+import { ASSOC_TYPES, LEGAL_BASES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
 
 const portalList = PORTALS.map((p) => `"${p.key}" = ${p.label}`).join("; ");
 
@@ -241,6 +241,48 @@ export function registerTools(server: McpServer, svc: Service) {
       annotations: WRITE,
     },
     async (a, ctx) => run(() => svc.addPropertyOptions(a.portal, a.confirm_portal, a.objectType, a.properties, a.options, userOf(ctx))),
+  );
+
+  server.registerTool(
+    "get_email_subscriptions",
+    {
+      title: "Get email subscriptions",
+      description:
+        "Read a contact's email subscription types in ONE portal (e.g. One to One, Marketing Information, a newsletter) and whether each is SUBSCRIBED, UNSUBSCRIBED or NOT_SPECIFIED, with the date and reason HubSpot recorded. Needs the communication_preferences.read scope on that portal's app.",
+      inputSchema: z.object({ portal, email: z.string().email().describe("The contact's email address (the contact must exist in this portal).") }),
+      annotations: READ,
+    },
+    async (a) => run(() => svc.getEmailSubscriptions(a.portal, a.email)),
+  );
+
+  server.registerTool(
+    "unsubscribe_email",
+    {
+      title: "Record an email opt-out",
+      description:
+        "Opt a contact OUT of one email subscription type, or out of all email, in ONE portal, through HubSpot's subscription API, so the opt-out is in the contact's subscription history with its date and reason. Use when someone asks not to be emailed. Unsubscribe only: this connector cannot subscribe anyone. A repeat call changes nothing. Needs the communication_preferences.write scope on that portal's app. Requires confirm_portal.",
+      inputSchema: z.object({
+        portal,
+        confirm_portal: confirmPortal,
+        email: z.string().email().describe("The contact's email address (the contact must exist in this portal)."),
+        subscription: z
+          .string()
+          .min(1)
+          .describe('Subscription type name (e.g. "One to One"), its numeric ID, or "all" to opt out of all email. get_email_subscriptions lists them.'),
+        explanation: z
+          .string()
+          .min(1)
+          .max(1000)
+          .describe('Why, stored with the opt-out, e.g. "Replied \'no thanks\' to outreach on 2026-11-30 (Gmail message 1a2b...)". No other personal data.'),
+        legalBasis: z
+          .enum(LEGAL_BASES)
+          .optional()
+          .describe("Only if HubSpot asks for one (portals with data privacy settings on)."),
+      }),
+      annotations: { ...WRITE, idempotentHint: true },
+    },
+    async (a, ctx) =>
+      run(() => svc.unsubscribeEmail(a.portal, a.confirm_portal, { email: a.email, subscription: a.subscription, explanation: a.explanation, legalBasis: a.legalBasis }, userOf(ctx))),
   );
 
   server.registerTool(

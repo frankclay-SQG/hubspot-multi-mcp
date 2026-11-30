@@ -17,9 +17,11 @@ Add or change portals in `lib/portals.ts`.
 
 ## Tools
 
-**Read (no confirmation):** `list_portals`, `search_records`, `get_record`, `list_properties`, `list_pipelines`, `get_notes`, `find_across_portals`.
+**Read (no confirmation):** `list_portals`, `search_records`, `get_record`, `list_properties`, `list_pipelines`, `get_notes`, `find_across_portals`, `get_email_subscriptions`.
 
-**Write (Claude asks first):** `create_record` (find-or-create; never overwrites), `update_record` (returns before/after), `create_note`, `create_task`, `update_task` (subject, notes, due date, status, priority; returns before/after), `add_property_options` (append-only dropdown options; never removes, renames or reorders), `associate`.
+**Write (Claude asks first):** `create_record` (find-or-create; never overwrites), `update_record` (returns before/after), `create_note`, `create_task`, `update_task` (subject, notes, due date, status, priority; returns before/after), `add_property_options` (append-only dropdown options; never removes, renames or reorders), `associate`, `unsubscribe_email` (records an email opt-out for one subscription type or all email through HubSpot's subscription API; unsubscribe only).
+
+**Why `unsubscribe_email` exists:** HubSpot's subscription properties (`hs_email_optout`, `hs_email_optout_<id>`) are read-only through the CRM API, so `update_record` can't set them. `unsubscribe_email` uses the Communication Preferences API, so the opt-out lands in the contact's subscription history with its date and reason. It never subscribes anyone, only works on a contact that exists in that portal, honors the portal's blocked domains, and a repeat call changes nothing.
 
 **Not included:** delete, merge, bulk import, and cross-portal copy. Do those in HubSpot itself.
 
@@ -44,6 +46,7 @@ Add or change portals in `lib/portals.ts`.
    - `crm.schemas.contacts.read`, `crm.schemas.companies.read`, `crm.schemas.deals.read`
    - `crm.schemas.contacts.write` (and `.companies.write` / `.deals.write` if you want options on those objects) — needed only for `add_property_options`; without it that tool returns HubSpot's 403 and nothing else changes
    - `crm.objects.owners.read`
+   - `communication_preferences.read` and `communication_preferences.write` (or `communication_preferences.read_write`) — needed only for `get_email_subscriptions` and `unsubscribe_email`; without them those tools say which scope to add and nothing else changes
 2. **Vercel env vars:** see `.env.example`.
 3. **OAuth provider** (WorkOS AuthKit or Clerk):
    - Enable dynamic client registration / MCP support.

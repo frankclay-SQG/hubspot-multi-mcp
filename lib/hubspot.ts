@@ -146,4 +146,59 @@ export class HubSpotClient {
   pipelines(objectType: "deals" | "tickets") {
     return this.request<{ results: any[] }>("GET", `/crm/v3/pipelines/${objectType}`);
   }
+
+  // ─── email subscriptions (Communication Preferences API v4) ───────────────
+  // HubSpot's subscription properties (hs_email_optout, hs_email_optout_<id>)
+  // are read-only through the CRM objects API; status changes must go through
+  // these endpoints. Needs the communication_preferences.read / .write scopes.
+
+  subscriptionDefinitions() {
+    return this.request<{ results: SubscriptionDefinition[] }>("GET", "/communication-preferences/v4/definitions");
+  }
+
+  subscriptionStatuses(email: string) {
+    return this.request<{ results: SubscriptionStatus[] }>(
+      "GET",
+      `/communication-preferences/v4/statuses/${encodeURIComponent(email)}?channel=EMAIL`,
+    );
+  }
+
+  /** Sets one subscription type to UNSUBSCRIBED. There is deliberately no subscribe counterpart. */
+  unsubscribeOne(email: string, subscriptionId: string, legalBasisExplanation: string, legalBasis?: string) {
+    return this.request<SubscriptionStatus>("POST", `/communication-preferences/v4/statuses/${encodeURIComponent(email)}`, {
+      subscriptionId: Number(subscriptionId),
+      statusState: "UNSUBSCRIBED",
+      channel: "EMAIL",
+      legalBasisExplanation,
+      ...(legalBasis ? { legalBasis } : {}),
+    });
+  }
+
+  /** Opts the address out of all email. */
+  unsubscribeAll(email: string) {
+    return this.request<{ results?: SubscriptionStatus[] } | undefined>(
+      "POST",
+      `/communication-preferences/v4/statuses/${encodeURIComponent(email)}/unsubscribe-all?channel=EMAIL&verbose=true`,
+    );
+  }
+}
+
+export interface SubscriptionDefinition {
+  id: string | number;
+  name: string;
+  description?: string;
+  purpose?: string;
+  communicationMethod?: string;
+  isActive?: boolean;
+  isInternal?: boolean;
+}
+
+export interface SubscriptionStatus {
+  subscriptionId: string | number;
+  status: "SUBSCRIBED" | "UNSUBSCRIBED" | "NOT_SPECIFIED";
+  source?: string;
+  legalBasis?: string;
+  legalBasisExplanation?: string;
+  timestamp?: string;
+  channel?: string;
 }
