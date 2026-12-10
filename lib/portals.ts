@@ -80,6 +80,16 @@ export const PORTALS: PortalConfig[] = [
     writesAllowed: true,
     blockedDomains: ["hologic.com"],
   },
+  {
+    // Cancer Coach USA (Dr. Danielle Clay). Uses a HubSpot service key (pat-na2-...).
+    key: "ccusa",
+    label: "Cancer Coach USA",
+    tokenEnv: "HS_TOKEN_CCUSA",
+    portalIdEnv: "HS_PORTAL_ID_CCUSA",
+    portalId: "248311576",
+    writesAllowed: true,
+    blockedDomains: ["hologic.com"],
+  },
 ];
 
 /** Extra blocked domains per portal from env, e.g. BLOCKED_DOMAINS_NEWDAWN="a.com,b.com". */

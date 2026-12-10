@@ -10,8 +10,9 @@ A private MCP server that gives Claude access to several HubSpot portals through
 | `korma` | KORMA-USA |
 | `viola` | Viola Holdings |
 | `clay` | Clay Agency (optional) |
+| `ccusa` | Cancer Coach USA (Hub ID 248311576) |
 
-Cancer Coach USA is not included (it uses Viotto, not HubSpot). A portal with no token configured shows as "unavailable" and is otherwise ignored.
+A portal with no token configured shows as "unavailable" and is otherwise ignored.
 
 Add or change portals in `lib/portals.ts`.
 

@@ -176,7 +176,7 @@ describe("portal verification", () => {
     const r = await svc.listPortals();
     const ok = Object.fromEntries(r.map((p) => [p.portal, p.status]));
     expect(ok).toMatchObject({ newdawn: "ok", clay: "ok", sqg: "ok" });
-    expect(r.map((p) => p.portal)).toEqual(["newdawn", "ndconsulting", "sqg", "korma", "viola", "clay"]);
+    expect(r.map((p) => p.portal)).toEqual(["newdawn", "ndconsulting", "sqg", "korma", "viola", "clay", "ccusa"]);
   });
 
   it("disables a portal whose token belongs to a different Hub ID (swapped tokens)", async () => {
