@@ -21,6 +21,7 @@ function fakeHubSpot(portals: Record<string, string>) {
     return propStores.get(k)!;
   };
   const scopeless = new Set<string>(); // hubs whose app lacks the schema write scope
+  const dispositions = new Map<string, { id: string; label: string; deleted?: boolean }[]>(); // hub -> call outcomes
   const store = (hub: string, type: string) => {
     if (!stores.has(hub)) stores.set(hub, new Map());
     const s = stores.get(hub)!;
@@ -40,6 +41,10 @@ function fakeHubSpot(portals: Record<string, string>) {
     const parts = u.pathname.split("/").filter(Boolean);
 
     if (u.pathname === "/account-info/v3/details") return json(200, { portalId: Number(hub), accountType: "STANDARD", uiDomain: "app.hubspot.com" });
+    if (u.pathname === "/calling/v1/dispositions") {
+      if (!dispositions.has(hub)) return json(403, { message: "This app hasn't been granted all required scopes." });
+      return json(200, dispositions.get(hub));
+    }
 
     // /crm/v3/properties/{type}
     if (parts[0] === "crm" && parts[1] === "v3" && parts[2] === "properties" && !parts[4]) {
@@ -123,7 +128,7 @@ function fakeHubSpot(portals: Record<string, string>) {
     }
     return json(404, { message: `unhandled ${method} ${u.pathname}` });
   };
-  return { fetchImpl: fetchImpl as typeof fetch, store, calls, assoc, props, scopeless };
+  return { fetchImpl: fetchImpl as typeof fetch, store, calls, assoc, props, scopeless, dispositions };
 }
 
 const ENV = {
@@ -491,6 +496,26 @@ describe("calls and meetings (read-only, OPS-49)", () => {
     // No optionLabels when every label equals its value (keeps existing output unchanged).
     const d = await svc.listProperties("newdawn", "calls", "direction");
     expect(d.properties[0]).not.toHaveProperty("optionLabels");
+  });
+
+  it("fills hs_call_disposition labels from HubSpot's call outcome list when the property has no options", async () => {
+    hs.props(ND, "calls").set("hs_call_disposition", { name: "hs_call_disposition", label: "Call outcome", type: "enumeration", fieldType: "select", options: [] });
+    hs.dispositions.set(ND, [
+      { id: "f240bbac-87c9-4f6e-bf70-924b57d47db7", label: "Connected" },
+      { id: "73a0d17f-1163-4015-bdd5-ec830791da20", label: "No answer" },
+      { id: "old-guid", label: "Retired", deleted: true },
+    ]);
+    const r = await svc.listProperties("newdawn", "calls", "disposition");
+    expect(r.properties[0].optionLabels).toEqual({ "f240bbac-87c9-4f6e-bf70-924b57d47db7": "Connected", "73a0d17f-1163-4015-bdd5-ec830791da20": "No answer" });
+    expect(r).not.toHaveProperty("note");
+    expect(writes()).toHaveLength(0);
+  });
+
+  it("still lists call properties, with a note, when the outcome list can't be read", async () => {
+    hs.props(ND, "calls").set("hs_call_disposition", { name: "hs_call_disposition", label: "Call outcome", type: "enumeration", fieldType: "select" });
+    const r = await svc.listProperties("newdawn", "calls", "disposition");
+    expect(r.properties[0].name).toBe("hs_call_disposition");
+    expect((r as any).note).toMatch(/Could not load call outcome labels.*403/);
   });
 
   it("stays read-only: no write tool accepts calls or meetings", () => {

@@ -143,6 +143,11 @@ export class HubSpotClient {
     return this.request<any>("PATCH", `/crm/v3/properties/${objectType}/${encodeURIComponent(name)}`, body);
   }
 
+  /** Call outcomes (default + custom). hs_call_disposition stores these GUIDs, but the property definition carries no options. */
+  callDispositions() {
+    return this.request<{ id: string; label: string; deleted?: boolean }[]>("GET", "/calling/v1/dispositions");
+  }
+
   pipelines(objectType: "deals" | "tickets") {
     return this.request<{ results: any[] }>("GET", `/crm/v3/pipelines/${objectType}`);
   }

@@ -217,8 +217,19 @@ export class Service {
     const { p, hs } = await this.open(key);
     const r = await hs.properties(objectType);
     const needle = nameContains?.toLowerCase();
-    const props = r.results
-      .filter((x) => !needle || x.name.toLowerCase().includes(needle) || String(x.label).toLowerCase().includes(needle))
+    const filtered = r.results.filter((x) => !needle || x.name.toLowerCase().includes(needle) || String(x.label).toLowerCase().includes(needle));
+    // hs_call_disposition has no options on its definition; HubSpot keeps call outcomes in a separate list.
+    let dispositionNote: string | undefined;
+    const disp = objectType === "calls" ? filtered.find((x) => x.name === "hs_call_disposition" && !x.options?.length) : undefined;
+    if (disp) {
+      try {
+        const list = await hs.callDispositions();
+        disp.options = (list ?? []).filter((d) => !d.deleted).map((d) => ({ value: d.id, label: d.label }));
+      } catch (e) {
+        dispositionNote = `Could not load call outcome labels: ${(e as Error).message}`;
+      }
+    }
+    const props = filtered
       .map((x) => {
         const opts: any[] = x.options ?? [];
         // optionLabels only when a label differs from its value (e.g. call disposition GUIDs → "Connected").
@@ -232,7 +243,7 @@ export class Service {
           ...(labelled ? { optionLabels: Object.fromEntries(opts.map((o) => [o.value, o.label])) } : {}),
         };
       });
-    return { tag: portalTag(p), count: props.length, properties: props };
+    return { tag: portalTag(p), count: props.length, properties: props, ...(dispositionNote ? { note: dispositionNote } : {}) };
   }
 
   async listPipelines(key: string, objectType: "deals" | "tickets") {
