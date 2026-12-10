@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { HubSpotError } from "./hubspot";
 import { GuardrailError, PORTAL_KEYS, PORTALS } from "./portals";
-import { ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
+import { ASSOC_TYPES, GET_ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
 
 const portalList = PORTALS.map((p) => `"${p.key}" = ${p.label}`).join("; ");
 
@@ -52,7 +52,8 @@ export function registerTools(server: McpServer, svc: Service) {
     "search_records",
     {
       title: "Search records",
-      description: "Search contacts, companies, deals, tickets or tasks in ONE portal by free text and/or property filters. Use list_properties to find exact property names.",
+      description:
+        "Search contacts, companies, deals, tickets, tasks, calls or meetings in ONE portal by free text and/or property filters. Use list_properties to find exact property names. Calls and meetings are read-only; filter them on hs_timestamp, hs_createdate or hs_meeting_start_time (epoch ms or ISO).",
       inputSchema: z.object({
         portal,
         objectType: z.enum(READ_TYPES),
@@ -85,13 +86,14 @@ export function registerTools(server: McpServer, svc: Service) {
     "get_record",
     {
       title: "Get record",
-      description: "Get one record from ONE portal, with chosen properties and associated record IDs.",
+      description:
+        "Get one record from ONE portal, with chosen properties and associated record IDs (e.g. a contact's calls and meetings, or a call's contacts).",
       inputSchema: z.object({
         portal,
         objectType: z.enum(READ_TYPES),
         id: recordId,
         properties: z.array(z.string()).optional(),
-        associations: z.array(z.enum(["contacts", "companies", "deals", "tickets", "notes", "tasks"])).optional(),
+        associations: z.array(z.enum(GET_ASSOC_TYPES)).optional(),
       }),
       annotations: READ,
     },
@@ -102,7 +104,8 @@ export function registerTools(server: McpServer, svc: Service) {
     "list_properties",
     {
       title: "List properties",
-      description: "List property definitions (internal name, label, type, allowed values) for an object type in ONE portal.",
+      description:
+        "List property definitions (internal name, label, type, allowed values) for an object type in ONE portal. When option labels differ from values (e.g. hs_call_disposition), optionLabels maps value → label.",
       inputSchema: z.object({ portal, objectType: z.enum(READ_TYPES), nameContains: z.string().optional().describe("Filter by name/label substring.") }),
       annotations: READ,
     },

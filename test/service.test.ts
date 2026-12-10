@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { domainOf, isBlockedDomain } from "@/lib/guardrails";
 import { GuardrailError } from "@/lib/portals";
-import { Service } from "@/lib/service";
+import { ASSOC_TYPES, READ_TYPES, Service, WRITE_TYPES } from "@/lib/service";
 
 /**
  * Minimal fake HubSpot: one in-memory store per token, keyed by Hub ID.
@@ -41,6 +41,11 @@ function fakeHubSpot(portals: Record<string, string>) {
 
     if (u.pathname === "/account-info/v3/details") return json(200, { portalId: Number(hub), accountType: "STANDARD", uiDomain: "app.hubspot.com" });
 
+    // /crm/v3/properties/{type}
+    if (parts[0] === "crm" && parts[1] === "v3" && parts[2] === "properties" && !parts[4]) {
+      return json(200, { results: [...props(hub, parts[3]).values()] });
+    }
+
     // /crm/v3/properties/{type}/{name}
     if (parts[0] === "crm" && parts[1] === "v3" && parts[2] === "properties" && parts[4]) {
       const def = props(hub, parts[3]).get(decodeURIComponent(parts[4]));
@@ -58,7 +63,25 @@ function fakeHubSpot(portals: Record<string, string>) {
       const s = store(hub, type);
       if (parts[4] === "search") {
         const f = body.filterGroups?.[0]?.filters ?? [];
-        const results = [...s.values()].filter((r) => f.every((x: any) => x.operator !== "EQ" || (r.properties[x.propertyName] ?? "").toLowerCase() === String(x.value).toLowerCase()));
+        const num = (v: unknown) => (/^\d+$/.test(String(v)) ? Number(v) : Date.parse(String(v)));
+        const match = (r: Rec, x: any) => {
+          const have = r.properties[x.propertyName];
+          switch (x.operator) {
+            case "EQ":
+              return (have ?? "").toLowerCase() === String(x.value).toLowerCase();
+            case "GTE":
+              return have !== undefined && num(have) >= num(x.value);
+            case "GT":
+              return have !== undefined && num(have) > num(x.value);
+            case "LTE":
+              return have !== undefined && num(have) <= num(x.value);
+            case "LT":
+              return have !== undefined && num(have) < num(x.value);
+            default:
+              return true;
+          }
+        };
+        const results = [...s.values()].filter((r) => f.every((x: any) => match(r, x))).map((r) => ({ id: r.id, properties: Object.fromEntries((body.properties ?? []).filter((p: string) => p in r.properties).map((p: string) => [p, r.properties[p]])) }));
         return json(200, { total: results.length, results });
       }
       if (parts[4] === "batch") return json(200, { results: body.inputs.map((i: any) => s.get(i.id)).filter(Boolean) });
@@ -72,6 +95,17 @@ function fakeHubSpot(portals: Record<string, string>) {
       if (method === "PATCH") {
         Object.assign(r.properties, body.properties);
         return json(200, r);
+      }
+      const want = u.searchParams.get("associations");
+      if (want) {
+        const associations: Record<string, { results: { id: string; type: string }[] }> = {};
+        for (const to of want.split(",")) {
+          const ids = assoc
+            .filter((a) => a.hub === hub && ((a.from === type && a.fromId === r.id && a.to === to) || (a.to === type && a.toId === r.id && a.from === to)))
+            .map((a) => (a.from === to ? a.fromId : a.toId));
+          if (ids.length) associations[to] = { results: ids.map((id) => ({ id, type: `${type}_to_${to}` })) };
+        }
+        return json(200, { ...r, ...(Object.keys(associations).length ? { associations } : {}) });
       }
       return json(200, r);
     }
@@ -356,5 +390,114 @@ describe("update_task", () => {
     hs.assoc.push({ hub: "246454273", from: "tasks", fromId: "77", to: "contacts", toId: "55" });
     await expect(svc.updateTask("newdawn", "newdawn", "77", { status: "COMPLETED" })).rejects.toThrow(/blocked/);
     expect(hs.store("246454273", "tasks").get("77")!.properties.hs_task_status).toBe("NOT_STARTED");
+  });
+});
+
+describe("calls and meetings (read-only, OPS-49)", () => {
+  const ND = "246454273";
+  const DAY = 24 * 60 * 60 * 1000;
+  const NOW = Date.parse("2026-12-09T23:00:00Z");
+  const seed = () => {
+    const calls = hs.store(ND, "calls");
+    calls.set("901", { id: "901", properties: { hs_timestamp: String(NOW - 2 * DAY), hs_createdate: String(NOW - 2 * DAY), hs_call_disposition: "f240bbac-87c9-4f6e-bf70-924b57d47db7", hs_call_body: "Talked about Medicare options", hs_call_direction: "OUTBOUND", hs_call_status: "COMPLETED", hs_call_to_number: "+18045550101", hs_call_from_number: "+18049153005" } });
+    calls.set("902", { id: "902", properties: { hs_timestamp: String(NOW - 10 * DAY), hs_createdate: String(NOW - 10 * DAY), hs_call_direction: "INBOUND", hs_call_status: "COMPLETED" } });
+    hs.store(ND, "meetings").set("801", { id: "801", properties: { hs_meeting_title: "Plan review", hs_meeting_start_time: "2026-12-11T15:00:00Z", hs_meeting_outcome: "SCHEDULED", hs_meeting_source: "MEETINGS_PUBLIC", hs_meeting_location: "Phone" } });
+    hs.store(ND, "contacts").set("55", { id: "55", properties: { email: "client@example.com", firstname: "Pat" } });
+    hs.assoc.push({ hub: ND, from: "calls", fromId: "901", to: "contacts", toId: "55" });
+    hs.assoc.push({ hub: ND, from: "meetings", fromId: "801", to: "contacts", toId: "55" });
+  };
+  const writes = () => hs.calls.filter((c) => c.method !== "GET" && !c.path.endsWith("/search") && !c.path.endsWith("/batch/read"));
+
+  it("searches calls in a time window and returns the fields the call sync needs", async () => {
+    seed();
+    const r = await svc.search("newdawn", "calls", { filters: [{ property: "hs_timestamp", operator: "GTE", value: String(NOW - 7 * DAY) }] });
+    expect(r.tag).toBe("[portal: newdawn — New Dawn Insurance Agency]");
+    expect(r.results.map((x) => x.id)).toEqual(["901"]);
+    expect(r.results[0].properties).toMatchObject({
+      hs_call_disposition: "f240bbac-87c9-4f6e-bf70-924b57d47db7",
+      hs_call_body: "Talked about Medicare options",
+      hs_call_direction: "OUTBOUND",
+      hs_call_status: "COMPLETED",
+      hs_call_to_number: "+18045550101",
+      hs_call_from_number: "+18049153005",
+    });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it("asks HubSpot for every default call and meeting property", async () => {
+    const sent: any[] = [];
+    const inner = hs.fetchImpl;
+    const spy = (async (u: any, i: any) => {
+      if (String(u).endsWith("/search")) sent.push(JSON.parse(String(i.body)));
+      return inner(u, i);
+    }) as typeof fetch;
+    const s2 = new Service(spy);
+    await s2.search("newdawn", "calls", {});
+    await s2.search("newdawn", "meetings", {});
+    expect(sent[0].properties).toEqual(expect.arrayContaining(["hs_call_disposition", "hs_call_body", "hs_timestamp", "hs_createdate", "hs_call_direction", "hs_call_status", "hs_call_to_number", "hs_call_from_number"]));
+    expect(sent[1].properties).toEqual(expect.arrayContaining(["hs_meeting_title", "hs_meeting_start_time", "hs_meeting_outcome", "hs_meeting_source", "hs_meeting_location"]));
+  });
+
+  it("searches meetings by start time", async () => {
+    seed();
+    const r = await svc.search("newdawn", "meetings", { filters: [{ property: "hs_meeting_start_time", operator: "GTE", value: "2026-12-10T00:00:00Z" }] });
+    expect(r.results.map((x) => x.id)).toEqual(["801"]);
+    expect(r.results[0].properties).toMatchObject({ hs_meeting_title: "Plan review", hs_meeting_outcome: "SCHEDULED", hs_meeting_source: "MEETINGS_PUBLIC", hs_meeting_location: "Phone" });
+  });
+
+  it("gets a contact's calls and meetings, and a call's contacts", async () => {
+    seed();
+    const c = await svc.getRecord("newdawn", "contacts", "55", undefined, ["calls", "meetings"]);
+    expect((c as any).record.associations.calls.results.map((x: any) => x.id)).toEqual(["901"]);
+    expect((c as any).record.associations.meetings.results.map((x: any) => x.id)).toEqual(["801"]);
+    const call = await svc.getRecord("newdawn", "calls", "901", undefined, ["contacts"]);
+    expect((call as any).found).toBe(true);
+    expect((call as any).record.properties.hs_call_direction).toBe("OUTBOUND");
+    expect((call as any).record.associations.contacts.results.map((x: any) => x.id)).toEqual(["55"]);
+    expect(writes()).toHaveLength(0);
+  });
+
+  it("does not see another portal's calls", async () => {
+    seed(); // seeded in newdawn only
+    const r = await svc.search("sqg", "calls", {});
+    expect(r.total).toBe(0);
+    const g = await svc.getRecord("sqg", "calls", "901");
+    expect((g as any).found).toBe(false);
+  });
+
+  it("lists call properties with disposition labels", async () => {
+    hs.props(ND, "calls").set("hs_call_disposition", {
+      name: "hs_call_disposition",
+      label: "Call outcome",
+      type: "enumeration",
+      fieldType: "select",
+      options: [
+        { label: "Connected", value: "f240bbac-87c9-4f6e-bf70-924b57d47db7" },
+        { label: "No answer", value: "73a0d17f-1163-4015-bdd5-ec830791da20" },
+      ],
+    });
+    hs.props(ND, "calls").set("hs_call_direction", { name: "hs_call_direction", label: "Call direction", type: "enumeration", fieldType: "select", options: [{ label: "INBOUND", value: "INBOUND" }] });
+    const r = await svc.listProperties("newdawn", "calls", "disposition");
+    expect(r.properties).toEqual([
+      {
+        name: "hs_call_disposition",
+        label: "Call outcome",
+        type: "enumeration",
+        fieldType: "select",
+        options: ["f240bbac-87c9-4f6e-bf70-924b57d47db7", "73a0d17f-1163-4015-bdd5-ec830791da20"],
+        optionLabels: { "f240bbac-87c9-4f6e-bf70-924b57d47db7": "Connected", "73a0d17f-1163-4015-bdd5-ec830791da20": "No answer" },
+      },
+    ]);
+    // No optionLabels when every label equals its value (keeps existing output unchanged).
+    const d = await svc.listProperties("newdawn", "calls", "direction");
+    expect(d.properties[0]).not.toHaveProperty("optionLabels");
+  });
+
+  it("stays read-only: no write tool accepts calls or meetings", () => {
+    expect(READ_TYPES).toEqual(expect.arrayContaining(["calls", "meetings"]));
+    for (const t of ["calls", "meetings"]) {
+      expect(WRITE_TYPES as readonly string[]).not.toContain(t);
+      expect(ASSOC_TYPES as readonly string[]).not.toContain(t);
+    }
   });
 });

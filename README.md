@@ -19,6 +19,8 @@ Add or change portals in `lib/portals.ts`.
 
 **Read (no confirmation):** `list_portals`, `search_records`, `get_record`, `list_properties`, `list_pipelines`, `get_notes`, `find_across_portals`.
 
+`search_records`, `get_record` and `list_properties` also read **calls** and **meetings** (read-only: no tool creates, updates or associates them). `get_record` can return a contact's `calls` and `meetings`, or a call's `contacts`. `list_properties` adds `optionLabels` (value → label) when labels differ from values, e.g. `hs_call_disposition`.
+
 **Write (Claude asks first):** `create_record` (find-or-create; never overwrites), `update_record` (returns before/after), `create_note`, `create_task`, `update_task` (subject, notes, due date, status, priority; returns before/after), `add_property_options` (append-only dropdown options; never removes, renames or reorders), `associate`.
 
 **Not included:** delete, merge, bulk import, and cross-portal copy. Do those in HubSpot itself.
@@ -37,7 +39,7 @@ Add or change portals in `lib/portals.ts`.
 ## Setup
 
 1. **HubSpot:** in each portal go to Settings → Integrations → Private Apps (or Legacy Apps / Development → Apps) and create `Claude Multi-Portal Connector` with these scopes:
-   - `crm.objects.contacts.read/write`
+   - `crm.objects.contacts.read/write` (the v3 calls and meetings endpoints also accept `crm.objects.contacts.read`; if HubSpot returns 403 on calls or meetings, add `crm.objects.calls.read` and `crm.objects.meetings.read` where the app's scope list offers them)
    - `crm.objects.companies.read/write`
    - `crm.objects.deals.read/write`
    - `tickets` (optional)

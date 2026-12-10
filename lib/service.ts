@@ -8,9 +8,12 @@ import { assertConfirmed, assertNotBlocked, assertRecordId, assertWritable } fro
 import { HubSpotClient, HubSpotError, type Fetch } from "./hubspot";
 import { allPortals, getPortal, GuardrailError, portalTag, type ResolvedPortal } from "./portals";
 
-export const READ_TYPES = ["contacts", "companies", "deals", "tickets", "tasks"] as const;
+/** Calls and meetings are READ-ONLY here: they are deliberately absent from WRITE_TYPES and ASSOC_TYPES. */
+export const READ_TYPES = ["contacts", "companies", "deals", "tickets", "tasks", "calls", "meetings"] as const;
 export const WRITE_TYPES = ["contacts", "companies", "deals", "tickets"] as const;
 export const ASSOC_TYPES = ["contacts", "companies", "deals", "tickets"] as const;
+/** What get_record can return associated IDs for. */
+export const GET_ASSOC_TYPES = ["contacts", "companies", "deals", "tickets", "notes", "tasks", "calls", "meetings"] as const;
 export type ReadType = (typeof READ_TYPES)[number];
 export type WriteType = (typeof WRITE_TYPES)[number];
 export type AssocType = (typeof ASSOC_TYPES)[number];
@@ -28,6 +31,14 @@ const DEFAULT_PROPS: Record<ReadType, string[]> = {
   deals: ["dealname", "amount", "dealstage", "pipeline", "closedate", "hubspot_owner_id", "createdate"],
   tickets: ["subject", "content", "hs_pipeline", "hs_pipeline_stage", "hs_ticket_priority", "createdate"],
   tasks: ["hs_task_subject", "hs_task_body", "hs_task_status", "hs_task_priority", "hs_timestamp"],
+  calls: [
+    "hs_call_title", "hs_call_disposition", "hs_call_body", "hs_timestamp", "hs_createdate", "hs_call_direction",
+    "hs_call_status", "hs_call_duration", "hs_call_to_number", "hs_call_from_number", "hs_call_recording_url", "hubspot_owner_id",
+  ],
+  meetings: [
+    "hs_meeting_title", "hs_meeting_start_time", "hs_meeting_end_time", "hs_meeting_outcome", "hs_meeting_source",
+    "hs_meeting_location", "hs_meeting_body", "hs_timestamp", "hs_createdate", "hubspot_owner_id",
+  ],
 };
 
 /** Property used to find-or-create, and to read the domain-bearing value for the blocklist. */
@@ -208,7 +219,19 @@ export class Service {
     const needle = nameContains?.toLowerCase();
     const props = r.results
       .filter((x) => !needle || x.name.toLowerCase().includes(needle) || String(x.label).toLowerCase().includes(needle))
-      .map((x) => ({ name: x.name, label: x.label, type: x.type, fieldType: x.fieldType, options: x.options?.length ? x.options.map((o: any) => o.value) : undefined }));
+      .map((x) => {
+        const opts: any[] = x.options ?? [];
+        // optionLabels only when a label differs from its value (e.g. call disposition GUIDs → "Connected").
+        const labelled = opts.some((o) => o.label !== undefined && o.label !== o.value);
+        return {
+          name: x.name,
+          label: x.label,
+          type: x.type,
+          fieldType: x.fieldType,
+          options: opts.length ? opts.map((o) => o.value) : undefined,
+          ...(labelled ? { optionLabels: Object.fromEntries(opts.map((o) => [o.value, o.label])) } : {}),
+        };
+      });
     return { tag: portalTag(p), count: props.length, properties: props };
   }
 
