@@ -124,6 +124,14 @@ export class HubSpotClient {
     });
   }
 
+  /** Active owners. Needs the crm.objects.owners.read scope. */
+  owners(after?: string) {
+    return this.request<{ results: any[]; paging?: { next?: { after: string } } }>(
+      "GET",
+      `/crm/v3/owners?limit=100&archived=false${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+    );
+  }
+
   properties(objectType: string) {
     return this.request<{ results: any[] }>("GET", `/crm/v3/properties/${objectType}`);
   }

@@ -13,6 +13,8 @@ const confirmPortal = z
   .string()
   .describe("Must repeat the exact `portal` value. A deliberate second confirmation that this write belongs in that portal.");
 const recordId = z.string().regex(/^\d+$/).describe("HubSpot record ID (numeric).");
+const defaultOwners = PORTALS.filter((p) => p.defaultOwnerId).map((p) => p.key).join(", ");
+const ownerId = z.string().regex(/^\d+$/).describe("HubSpot owner ID (numeric) from list_owners in the SAME portal. This is not a user ID.");
 const propertyMap = z.record(z.string(), z.string()).describe('HubSpot property internal names to string values, e.g. {"email":"a@b.com","firstname":"Ann"}.');
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
@@ -113,6 +115,17 @@ export function registerTools(server: McpServer, svc: Service) {
   );
 
   server.registerTool(
+    "list_owners",
+    {
+      title: "List owners",
+      description: "List the people that tasks and records can be assigned to in ONE portal, with their owner IDs, plus the portal's default owner if it has one.",
+      inputSchema: z.object({ portal }),
+      annotations: READ,
+    },
+    async (a) => run(() => svc.listOwners(a.portal)),
+  );
+
+  server.registerTool(
     "list_pipelines",
     {
       title: "List pipelines",
@@ -155,7 +168,8 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Create record (find-or-create)",
       description:
-        "Create a contact, company, deal or ticket in ONE portal. Contacts are matched by email and companies by domain: if one exists it is returned UNCHANGED (never overwritten). Requires confirm_portal.",
+        "Create a contact, company, deal or ticket in ONE portal. Contacts are matched by email and companies by domain: if one exists it is returned UNCHANGED (never overwritten). " +
+        `In portals with a default owner (${defaultOwners}), a new record goes to that owner unless hubspot_owner_id is given. Requires confirm_portal.`,
       inputSchema: z.object({ portal, confirm_portal: confirmPortal, objectType: z.enum(WRITE_TYPES), properties: propertyMap }),
       annotations: WRITE,
     },
@@ -188,7 +202,9 @@ export function registerTools(server: McpServer, svc: Service) {
     "create_task",
     {
       title: "Create task",
-      description: "Create a follow-up task (optionally linked to a record) in ONE portal. Requires confirm_portal.",
+      description:
+        "Create a follow-up task (optionally assigned to an owner and linked to a record) in ONE portal. " +
+        `Without ownerId the task is unassigned, except in portals with a default owner (${defaultOwners}), where it goes to that owner. Requires confirm_portal.`,
       inputSchema: z.object({
         portal,
         confirm_portal: confirmPortal,
@@ -196,6 +212,7 @@ export function registerTools(server: McpServer, svc: Service) {
         body: z.string().max(60000).optional(),
         dueDate: z.string().describe("YYYY-MM-DD or ISO timestamp."),
         priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional(),
+        ownerId: ownerId.optional(),
         relatedType: z.enum(ASSOC_TYPES).optional(),
         relatedId: recordId.optional(),
       }),
@@ -209,7 +226,7 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Update task",
       description:
-        "Change a task's subject, notes, due date, status (e.g. COMPLETED) or priority in ONE portal. Only the fields given change; returns before/after values. Requires confirm_portal.",
+        "Change a task's subject, notes, due date, status (e.g. COMPLETED), priority or owner in ONE portal. Only the fields given change; returns before/after values. Requires confirm_portal.",
       inputSchema: z.object({
         portal,
         confirm_portal: confirmPortal,
@@ -219,6 +236,7 @@ export function registerTools(server: McpServer, svc: Service) {
         dueDate: z.string().optional().describe("YYYY-MM-DD or ISO timestamp."),
         status: z.enum(TASK_STATUSES).optional(),
         priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional(),
+        ownerId: ownerId.optional(),
       }),
       annotations: WRITE,
     },
