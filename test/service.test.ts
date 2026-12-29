@@ -458,6 +458,54 @@ describe("owners", () => {
   });
 });
 
+describe("create_task type, time and links (OPS-50)", () => {
+  const seed = () => {
+    hs.store("246454273", "contacts").set("55", { id: "55", properties: { email: "p@acme.com" } });
+    hs.store("246454273", "deals").set("66", { id: "66", properties: { dealname: "D" } });
+  };
+  const linksOf = (taskId: string) => hs.assoc.filter((a) => a.from === "tasks" && a.fromId === taskId).map((a) => [a.to, a.toId]);
+
+  it("sets type, owner and time of day, and links a deal and a contact", async () => {
+    seed();
+    const t = await svc.createTask("newdawn", "newdawn", {
+      subject: "Move policy", dueDate: "2026-12-30T10:00:00-05:00", taskType: "CALL", ownerId: "501",
+      related: [{ type: "deals", id: "66" }, { type: "contacts", id: "55" }],
+    });
+    expect(hs.store("246454273", "tasks").get(t.taskId)!.properties).toMatchObject({ hs_task_type: "CALL", hubspot_owner_id: "501", hs_timestamp: "2026-12-30T15:00:00.000Z" });
+    expect(linksOf(t.taskId)).toEqual([["deals", "66"], ["contacts", "55"]]);
+    expect(t.linkedTo.map((l) => l.id)).toEqual(["66", "55"]);
+  });
+
+  it("keeps the old inputs and defaults, and links a repeated record once", async () => {
+    seed();
+    const a = await svc.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", relatedType: "contacts", relatedId: "55" });
+    expect(hs.store("246454273", "tasks").get(a.taskId)!.properties.hs_task_type).toBe("TODO");
+    expect(linksOf(a.taskId)).toEqual([["contacts", "55"]]);
+    const b = await svc.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", relatedType: "contacts", relatedId: "55", related: [{ type: "contacts", id: "55" }] });
+    expect(linksOf(b.taskId)).toEqual([["contacts", "55"]]);
+  });
+
+  it("creates nothing when any linked record is blocked, missing or unconfirmed", async () => {
+    seed();
+    hs.store("246454273", "contacts").set("77", { id: "77", properties: { email: "x@hologic.com" } });
+    const make = (id: string, confirm = "newdawn") => svc.createTask("newdawn", confirm, { subject: "x", dueDate: "2026-12-30", related: [{ type: "deals", id: "66" }, { type: "contacts", id }] });
+    await expect(make("77")).rejects.toThrow(/blocked/);
+    await expect(make("999")).rejects.toThrow(/different portal/);
+    await expect(make("55", "sqg")).rejects.toThrow(/confirm_portal/);
+    expect(hs.store("246454273", "tasks").size).toBe(0);
+  });
+
+  it("reports a failed link without hiding that the task exists", async () => {
+    seed();
+    const flaky = new Service((async (url: any, init: any) =>
+      init?.method === "PUT" && String(url).includes("/deals/") ? new Response(JSON.stringify({ message: "nope" }), { status: 400 }) : hs.fetchImpl(url, init)) as typeof fetch);
+    const t = await flaky.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", related: [{ type: "deals", id: "66" }, { type: "contacts", id: "55" }] });
+    expect(t.linkedTo.map((l) => l.id)).toEqual(["55"]);
+    expect(t.linkErrors![0]).toMatchObject({ id: "66", error: expect.stringMatching(/nope/) });
+    expect(t.warning).toMatch(/Do not create it again/);
+  });
+});
+
 describe("calls and meetings (read-only, OPS-49)", () => {
   const ND = "246454273";
   const DAY = 24 * 60 * 60 * 1000;

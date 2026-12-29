@@ -48,6 +48,8 @@ const VERIFY_TTL_MS = 10 * 60 * 1000;
 
 export const TASK_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "WAITING", "COMPLETED", "DEFERRED"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+export const TASK_TYPES = ["CALL", "EMAIL", "TODO"] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
 
 export interface OptionInput {
   label: string;
@@ -367,14 +369,17 @@ export class Service {
   createTask(
     key: string,
     confirm: string | undefined,
-    t: { subject: string; body?: string; dueDate: string; priority?: "LOW" | "MEDIUM" | "HIGH"; ownerId?: string; relatedType?: AssocType; relatedId?: string },
+    t: { subject: string; body?: string; dueDate: string; priority?: "LOW" | "MEDIUM" | "HIGH"; taskType?: TaskType; ownerId?: string; relatedType?: AssocType; relatedId?: string; related?: { type: AssocType; id: string }[] },
     ctx: Ctx = {},
   ) {
     return this.write(key, confirm, "create_task", ctx, async ({ p, v, hs }) => {
       const due = new Date(t.dueDate);
       if (Number.isNaN(due.getTime())) throw new GuardrailError(`"${t.dueDate}" is not a valid date. Use YYYY-MM-DD or an ISO timestamp.`);
       if ((t.relatedType && !t.relatedId) || (!t.relatedType && t.relatedId)) throw new GuardrailError("Give both relatedType and relatedId, or neither.");
-      if (t.relatedType && t.relatedId) await this.assertRecordNotBlocked(hs, p, t.relatedType, t.relatedId);
+      const links = [...(t.relatedType && t.relatedId ? [{ type: t.relatedType, id: t.relatedId }] : []), ...(t.related ?? [])]
+        .filter((l, i, all) => all.findIndex((x) => x.type === l.type && x.id === l.id) === i);
+      // Check every record before creating anything, so a refused link never leaves a stray task.
+      for (const l of links) await this.assertRecordNotBlocked(hs, p, l.type, l.id);
       if (t.ownerId !== undefined) assertRecordId(t.ownerId);
       const ownerId = t.ownerId ?? p.defaultOwnerId;
       const task = await hs.create("tasks", {
@@ -383,15 +388,29 @@ export class Service {
         hs_timestamp: due.toISOString(),
         hs_task_status: "NOT_STARTED",
         hs_task_priority: t.priority ?? "MEDIUM",
-        hs_task_type: "TODO",
+        hs_task_type: t.taskType ?? "TODO",
         ...(ownerId ? { hubspot_owner_id: ownerId } : {}),
       });
-      if (t.relatedType && t.relatedId) await hs.associateDefault("tasks", String(task.id), t.relatedType, t.relatedId);
+      // The task exists from here on: report a failed link instead of throwing, so a retry doesn't create a duplicate.
+      const linkedTo = [];
+      const linkErrors = [];
+      for (const l of links) {
+        const link = { objectType: l.type, id: l.id, url: this.recordUrl(v, l.type, l.id) };
+        try {
+          await hs.associateDefault("tasks", String(task.id), l.type, l.id);
+          linkedTo.push(link);
+        } catch (e) {
+          linkErrors.push({ ...link, error: (e as Error).message });
+        }
+      }
       return {
         taskId: String(task.id),
         due: due.toISOString(),
+        taskType: t.taskType ?? "TODO",
         ownerId: ownerId ?? null,
-        relatedTo: t.relatedType ? { objectType: t.relatedType, id: t.relatedId, url: this.recordUrl(v, t.relatedType, t.relatedId!) } : null,
+        relatedTo: linkedTo[0] ?? null,
+        linkedTo,
+        ...(linkErrors.length ? { warning: "The task was created, but some links failed. Do not create it again.", linkErrors } : {}),
         objectType: "tasks",
         recordId: String(task.id),
       };

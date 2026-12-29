@@ -22,7 +22,7 @@ Add or change portals in `lib/portals.ts`.
 
 `search_records`, `get_record` and `list_properties` also read **calls** and **meetings** (read-only: no tool creates, updates or associates them). `get_record` can return a contact's `calls` and `meetings`, or a call's `contacts`. `list_properties` adds `optionLabels` (value → label) when labels differ from values, e.g. `hs_call_disposition`.
 
-**Write (Claude asks first):** `create_record` (find-or-create; never overwrites), `update_record` (returns before/after), `create_note`, `create_task` (optional `ownerId`), `update_task` (subject, notes, due date, status, priority, owner; returns before/after), `add_property_options` (append-only dropdown options; never removes, renames or reorders), `associate`.
+**Write (Claude asks first):** `create_record` (find-or-create; never overwrites), `update_record` (returns before/after), `create_note`, `create_task` (optional `taskType`, `ownerId`, and `related` to link several records), `update_task` (subject, notes, due date, status, priority, owner; returns before/after), `add_property_options` (append-only dropdown options; never removes, renames or reorders), `associate`.
 
 **Owners:** `list_owners` gives the owner IDs for a portal. A portal with `defaultOwnerId` in `lib/portals.ts` assigns new tasks and new records to that owner when the call names none. `ccusa` assigns everything to Danielle. Existing records are never reassigned automatically.
 

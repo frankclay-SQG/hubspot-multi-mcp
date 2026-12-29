@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { HubSpotError } from "./hubspot";
 import { GuardrailError, PORTAL_KEYS, PORTALS } from "./portals";
-import { ASSOC_TYPES, GET_ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
+import { ASSOC_TYPES, GET_ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, TASK_TYPES, WRITE_TYPES } from "./service";
 
 const portalList = PORTALS.map((p) => `"${p.key}" = ${p.label}`).join("; ");
 
@@ -55,7 +55,8 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Search records",
       description:
-        "Search contacts, companies, deals, tickets, tasks, calls or meetings in ONE portal by free text and/or property filters. Use list_properties to find exact property names. Calls and meetings are read-only; filter them on hs_timestamp, hs_createdate or hs_meeting_start_time (epoch ms or ISO).",
+        "Search contacts, companies, deals, tickets, tasks, calls or meetings in ONE portal by free text and/or property filters. Use list_properties to find exact property names. Calls and meetings are read-only; filter them on hs_timestamp, hs_createdate or hs_meeting_start_time (epoch ms or ISO). " +
+        "To find a record's open tasks (e.g. to avoid duplicates), search tasks with filters associations.contact (or .company, .deal, .ticket) EQ the record ID and hs_task_status NEQ COMPLETED.",
       inputSchema: z.object({
         portal,
         objectType: z.enum(READ_TYPES),
@@ -203,18 +204,26 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Create task",
       description:
-        "Create a follow-up task (optionally assigned to an owner and linked to a record) in ONE portal. " +
+        "Create a follow-up task (optionally with a type, an owner and links to one or more records) in ONE portal. " +
         `Without ownerId the task is unassigned, except in portals with a default owner (${defaultOwners}), where it goes to that owner. Requires confirm_portal.`,
       inputSchema: z.object({
         portal,
         confirm_portal: confirmPortal,
         subject: z.string().min(1).max(500),
         body: z.string().max(60000).optional(),
-        dueDate: z.string().describe("YYYY-MM-DD or ISO timestamp."),
+        dueDate: z
+          .string()
+          .describe("ISO timestamp with a UTC offset, e.g. 2027-01-04T10:00:00-05:00; the time of day is kept. A bare YYYY-MM-DD means midnight UTC, which is the evening before in US time zones."),
         priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional(),
+        taskType: z.enum(TASK_TYPES).optional().describe("Default TODO."),
         ownerId: ownerId.optional(),
-        relatedType: z.enum(ASSOC_TYPES).optional(),
+        relatedType: z.enum(ASSOC_TYPES).optional().describe("One linked record. Use `related` for more than one."),
         relatedId: recordId.optional(),
+        related: z
+          .array(z.object({ type: z.enum(ASSOC_TYPES), id: recordId }))
+          .max(10)
+          .optional()
+          .describe('Records to link, e.g. [{"type":"deals","id":"123"},{"type":"contacts","id":"456"}]. All are checked before the task is created.'),
       }),
       annotations: WRITE,
     },
