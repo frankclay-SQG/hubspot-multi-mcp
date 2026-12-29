@@ -27,6 +27,11 @@ export interface PortalConfig {
    * (contacts by email domain, companies by domain).
    */
   blockedDomains: string[];
+  /**
+   * HubSpot owner ID that new tasks and records are assigned to when the call
+   * names no owner. Omit to leave them unassigned.
+   */
+  defaultOwnerId?: string;
 }
 
 export const PORTALS: PortalConfig[] = [
@@ -89,6 +94,7 @@ export const PORTALS: PortalConfig[] = [
     portalId: "248311576",
     writesAllowed: true,
     blockedDomains: ["hologic.com"],
+    defaultOwnerId: "88599841", // Danielle: everything in this portal is hers unless another owner is named
   },
 ];
 

@@ -41,6 +41,13 @@ function fakeHubSpot(portals: Record<string, string>) {
     const parts = u.pathname.split("/").filter(Boolean);
 
     if (u.pathname === "/account-info/v3/details") return json(200, { portalId: Number(hub), accountType: "STANDARD", uiDomain: "app.hubspot.com" });
+    if (u.pathname === "/crm/v3/owners") {
+      const all = [
+        { id: "501", firstName: "Ann", lastName: "Lee", email: "ann@example.com" },
+        { id: "502", firstName: "Bo", email: "bo@example.com" },
+      ];
+      return u.searchParams.get("after") ? json(200, { results: [all[1]] }) : json(200, { results: [all[0]], paging: { next: { after: "1" } } });
+    }
     if (u.pathname === "/calling/v1/dispositions") {
       if (!dispositions.has(hub)) return json(403, { message: "This app hasn't been granted all required scopes." });
       return json(200, dispositions.get(hub));
@@ -138,6 +145,7 @@ const ENV = {
   HS_PORTAL_ID_CLAY: "111",
   HS_TOKEN_SQG: "tok-sqg",
   HS_PORTAL_ID_SQG: "222",
+  HS_TOKEN_CCUSA: "tok-cc",
 };
 
 let hs: ReturnType<typeof fakeHubSpot>;
@@ -145,7 +153,7 @@ let svc: Service;
 beforeEach(() => {
   for (const [k, v] of Object.entries(ENV)) vi.stubEnv(k, v);
   vi.spyOn(console, "log").mockImplementation(() => {});
-  hs = fakeHubSpot({ "tok-nd": "246454273", "tok-clay": "111", "tok-sqg": "222" });
+  hs = fakeHubSpot({ "tok-nd": "246454273", "tok-clay": "111", "tok-sqg": "222", "tok-cc": "248311576" });
   svc = new Service(hs.fetchImpl);
 });
 afterEach(() => {
@@ -395,6 +403,106 @@ describe("update_task", () => {
     hs.assoc.push({ hub: "246454273", from: "tasks", fromId: "77", to: "contacts", toId: "55" });
     await expect(svc.updateTask("newdawn", "newdawn", "77", { status: "COMPLETED" })).rejects.toThrow(/blocked/);
     expect(hs.store("246454273", "tasks").get("77")!.properties.hs_task_status).toBe("NOT_STARTED");
+  });
+});
+
+describe("owners", () => {
+  const DANI = "88599841";
+  const props = (hub: string, type: string, id: string) => hs.store(hub, type).get(id)!.properties;
+
+  it("lists owners across pages, with the portal default", async () => {
+    const r = await svc.listOwners("ccusa");
+    expect(r.defaultOwnerId).toBe(DANI);
+    expect(r.owners).toEqual([
+      { ownerId: "501", name: "Ann Lee", email: "ann@example.com" },
+      { ownerId: "502", name: "Bo", email: "bo@example.com" },
+    ]);
+    expect((await svc.listOwners("sqg")).defaultOwnerId).toBeNull();
+  });
+
+  it("assigns new ccusa tasks and records to the default owner", async () => {
+    const t = await svc.createTask("ccusa", "ccusa", { subject: "x", dueDate: "2027-01-04" });
+    expect(t.ownerId).toBe(DANI);
+    expect(props("248311576", "tasks", t.taskId).hubspot_owner_id).toBe(DANI);
+    const c = await svc.createRecord("ccusa", "ccusa", "contacts", { email: "p@acme.com" });
+    expect(props("248311576", "contacts", c.record.id).hubspot_owner_id).toBe(DANI);
+  });
+
+  it("lets a named owner win over the default", async () => {
+    const t = await svc.createTask("ccusa", "ccusa", { subject: "x", dueDate: "2027-01-04", ownerId: "502" });
+    expect(props("248311576", "tasks", t.taskId).hubspot_owner_id).toBe("502");
+    const c = await svc.createRecord("ccusa", "ccusa", "contacts", { email: "p@acme.com", hubspot_owner_id: "502" });
+    expect(props("248311576", "contacts", c.record.id).hubspot_owner_id).toBe("502");
+  });
+
+  it("leaves an existing record's owner alone", async () => {
+    hs.store("248311576", "contacts").set("9", { id: "9", properties: { email: "p@acme.com", hubspot_owner_id: "501" } });
+    await svc.createRecord("ccusa", "ccusa", "contacts", { email: "p@acme.com" });
+    expect(props("248311576", "contacts", "9").hubspot_owner_id).toBe("501");
+  });
+
+  it("sets no owner in portals without a default", async () => {
+    const t = await svc.createTask("sqg", "sqg", { subject: "x", dueDate: "2027-01-04" });
+    expect(t.ownerId).toBeNull();
+    expect(props("222", "tasks", t.taskId)).not.toHaveProperty("hubspot_owner_id");
+    const c = await svc.createRecord("sqg", "sqg", "contacts", { email: "p@acme.com" });
+    expect(props("222", "contacts", c.record.id)).not.toHaveProperty("hubspot_owner_id");
+  });
+
+  it("reassigns a task without touching anything else, and refuses a bad owner ID", async () => {
+    const t = await svc.createTask("sqg", "sqg", { subject: "x", dueDate: "2027-01-04" });
+    const u = await svc.updateTask("sqg", "sqg", t.taskId, { ownerId: "501" });
+    expect(u.changes).toEqual([{ property: "hubspot_owner_id", before: null, after: "501" }]);
+    await expect(svc.updateTask("sqg", "sqg", t.taskId, { ownerId: "dani" })).rejects.toThrow(/not a valid/);
+    await expect(svc.createTask("sqg", "sqg", { subject: "x", dueDate: "2027-01-04", ownerId: "" })).rejects.toThrow(/not a valid/);
+  });
+});
+
+describe("create_task type, time and links (OPS-50)", () => {
+  const seed = () => {
+    hs.store("246454273", "contacts").set("55", { id: "55", properties: { email: "p@acme.com" } });
+    hs.store("246454273", "deals").set("66", { id: "66", properties: { dealname: "D" } });
+  };
+  const linksOf = (taskId: string) => hs.assoc.filter((a) => a.from === "tasks" && a.fromId === taskId).map((a) => [a.to, a.toId]);
+
+  it("sets type, owner and time of day, and links a deal and a contact", async () => {
+    seed();
+    const t = await svc.createTask("newdawn", "newdawn", {
+      subject: "Move policy", dueDate: "2026-12-30T10:00:00-05:00", taskType: "CALL", ownerId: "501",
+      related: [{ type: "deals", id: "66" }, { type: "contacts", id: "55" }],
+    });
+    expect(hs.store("246454273", "tasks").get(t.taskId)!.properties).toMatchObject({ hs_task_type: "CALL", hubspot_owner_id: "501", hs_timestamp: "2026-12-30T15:00:00.000Z" });
+    expect(linksOf(t.taskId)).toEqual([["deals", "66"], ["contacts", "55"]]);
+    expect(t.linkedTo.map((l) => l.id)).toEqual(["66", "55"]);
+  });
+
+  it("keeps the old inputs and defaults, and links a repeated record once", async () => {
+    seed();
+    const a = await svc.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", relatedType: "contacts", relatedId: "55" });
+    expect(hs.store("246454273", "tasks").get(a.taskId)!.properties.hs_task_type).toBe("TODO");
+    expect(linksOf(a.taskId)).toEqual([["contacts", "55"]]);
+    const b = await svc.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", relatedType: "contacts", relatedId: "55", related: [{ type: "contacts", id: "55" }] });
+    expect(linksOf(b.taskId)).toEqual([["contacts", "55"]]);
+  });
+
+  it("creates nothing when any linked record is blocked, missing or unconfirmed", async () => {
+    seed();
+    hs.store("246454273", "contacts").set("77", { id: "77", properties: { email: "x@hologic.com" } });
+    const make = (id: string, confirm = "newdawn") => svc.createTask("newdawn", confirm, { subject: "x", dueDate: "2026-12-30", related: [{ type: "deals", id: "66" }, { type: "contacts", id }] });
+    await expect(make("77")).rejects.toThrow(/blocked/);
+    await expect(make("999")).rejects.toThrow(/different portal/);
+    await expect(make("55", "sqg")).rejects.toThrow(/confirm_portal/);
+    expect(hs.store("246454273", "tasks").size).toBe(0);
+  });
+
+  it("reports a failed link without hiding that the task exists", async () => {
+    seed();
+    const flaky = new Service((async (url: any, init: any) =>
+      init?.method === "PUT" && String(url).includes("/deals/") ? new Response(JSON.stringify({ message: "nope" }), { status: 400 }) : hs.fetchImpl(url, init)) as typeof fetch);
+    const t = await flaky.createTask("newdawn", "newdawn", { subject: "x", dueDate: "2026-12-30", related: [{ type: "deals", id: "66" }, { type: "contacts", id: "55" }] });
+    expect(t.linkedTo.map((l) => l.id)).toEqual(["55"]);
+    expect(t.linkErrors![0]).toMatchObject({ id: "66", error: expect.stringMatching(/nope/) });
+    expect(t.warning).toMatch(/Do not create it again/);
   });
 });
 

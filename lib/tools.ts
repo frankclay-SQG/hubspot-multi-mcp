@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { HubSpotError } from "./hubspot";
 import { GuardrailError, PORTAL_KEYS, PORTALS } from "./portals";
-import { ASSOC_TYPES, GET_ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, WRITE_TYPES } from "./service";
+import { ASSOC_TYPES, GET_ASSOC_TYPES, READ_TYPES, Service, TASK_STATUSES, TASK_TYPES, WRITE_TYPES } from "./service";
 
 const portalList = PORTALS.map((p) => `"${p.key}" = ${p.label}`).join("; ");
 
@@ -13,6 +13,8 @@ const confirmPortal = z
   .string()
   .describe("Must repeat the exact `portal` value. A deliberate second confirmation that this write belongs in that portal.");
 const recordId = z.string().regex(/^\d+$/).describe("HubSpot record ID (numeric).");
+const defaultOwners = PORTALS.filter((p) => p.defaultOwnerId).map((p) => p.key).join(", ");
+const ownerId = z.string().regex(/^\d+$/).describe("HubSpot owner ID (numeric) from list_owners in the SAME portal. This is not a user ID.");
 const propertyMap = z.record(z.string(), z.string()).describe('HubSpot property internal names to string values, e.g. {"email":"a@b.com","firstname":"Ann"}.');
 
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true } as const;
@@ -53,7 +55,8 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Search records",
       description:
-        "Search contacts, companies, deals, tickets, tasks, calls or meetings in ONE portal by free text and/or property filters. Use list_properties to find exact property names. Calls and meetings are read-only; filter them on hs_timestamp, hs_createdate or hs_meeting_start_time (epoch ms or ISO).",
+        "Search contacts, companies, deals, tickets, tasks, calls or meetings in ONE portal by free text and/or property filters. Use list_properties to find exact property names. Calls and meetings are read-only; filter them on hs_timestamp, hs_createdate or hs_meeting_start_time (epoch ms or ISO). " +
+        "To find a record's open tasks (e.g. to avoid duplicates), search tasks with filters associations.contact (or .company, .deal, .ticket) EQ the record ID and hs_task_status NEQ COMPLETED.",
       inputSchema: z.object({
         portal,
         objectType: z.enum(READ_TYPES),
@@ -113,6 +116,17 @@ export function registerTools(server: McpServer, svc: Service) {
   );
 
   server.registerTool(
+    "list_owners",
+    {
+      title: "List owners",
+      description: "List the people that tasks and records can be assigned to in ONE portal, with their owner IDs, plus the portal's default owner if it has one.",
+      inputSchema: z.object({ portal }),
+      annotations: READ,
+    },
+    async (a) => run(() => svc.listOwners(a.portal)),
+  );
+
+  server.registerTool(
     "list_pipelines",
     {
       title: "List pipelines",
@@ -155,7 +169,8 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Create record (find-or-create)",
       description:
-        "Create a contact, company, deal or ticket in ONE portal. Contacts are matched by email and companies by domain: if one exists it is returned UNCHANGED (never overwritten). Requires confirm_portal.",
+        "Create a contact, company, deal or ticket in ONE portal. Contacts are matched by email and companies by domain: if one exists it is returned UNCHANGED (never overwritten). " +
+        `In portals with a default owner (${defaultOwners}), a new record goes to that owner unless hubspot_owner_id is given. Requires confirm_portal.`,
       inputSchema: z.object({ portal, confirm_portal: confirmPortal, objectType: z.enum(WRITE_TYPES), properties: propertyMap }),
       annotations: WRITE,
     },
@@ -188,16 +203,27 @@ export function registerTools(server: McpServer, svc: Service) {
     "create_task",
     {
       title: "Create task",
-      description: "Create a follow-up task (optionally linked to a record) in ONE portal. Requires confirm_portal.",
+      description:
+        "Create a follow-up task (optionally with a type, an owner and links to one or more records) in ONE portal. " +
+        `Without ownerId the task is unassigned, except in portals with a default owner (${defaultOwners}), where it goes to that owner. Requires confirm_portal.`,
       inputSchema: z.object({
         portal,
         confirm_portal: confirmPortal,
         subject: z.string().min(1).max(500),
         body: z.string().max(60000).optional(),
-        dueDate: z.string().describe("YYYY-MM-DD or ISO timestamp."),
+        dueDate: z
+          .string()
+          .describe("ISO timestamp with a UTC offset, e.g. 2027-01-04T10:00:00-05:00; the time of day is kept. A bare YYYY-MM-DD means midnight UTC, which is the evening before in US time zones."),
         priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional(),
-        relatedType: z.enum(ASSOC_TYPES).optional(),
+        taskType: z.enum(TASK_TYPES).optional().describe("Default TODO."),
+        ownerId: ownerId.optional(),
+        relatedType: z.enum(ASSOC_TYPES).optional().describe("One linked record. Use `related` for more than one."),
         relatedId: recordId.optional(),
+        related: z
+          .array(z.object({ type: z.enum(ASSOC_TYPES), id: recordId }))
+          .max(10)
+          .optional()
+          .describe('Records to link, e.g. [{"type":"deals","id":"123"},{"type":"contacts","id":"456"}]. All are checked before the task is created.'),
       }),
       annotations: WRITE,
     },
@@ -209,7 +235,7 @@ export function registerTools(server: McpServer, svc: Service) {
     {
       title: "Update task",
       description:
-        "Change a task's subject, notes, due date, status (e.g. COMPLETED) or priority in ONE portal. Only the fields given change; returns before/after values. Requires confirm_portal.",
+        "Change a task's subject, notes, due date, status (e.g. COMPLETED), priority or owner in ONE portal. Only the fields given change; returns before/after values. Requires confirm_portal.",
       inputSchema: z.object({
         portal,
         confirm_portal: confirmPortal,
@@ -219,6 +245,7 @@ export function registerTools(server: McpServer, svc: Service) {
         dueDate: z.string().optional().describe("YYYY-MM-DD or ISO timestamp."),
         status: z.enum(TASK_STATUSES).optional(),
         priority: z.enum(["LOW", "MEDIUM", "HIGH"]).optional(),
+        ownerId: ownerId.optional(),
       }),
       annotations: WRITE,
     },

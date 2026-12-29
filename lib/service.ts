@@ -30,7 +30,7 @@ const DEFAULT_PROPS: Record<ReadType, string[]> = {
   companies: ["name", "domain", "phone", "city", "state", "industry", "lifecyclestage", "createdate"],
   deals: ["dealname", "amount", "dealstage", "pipeline", "closedate", "hubspot_owner_id", "createdate"],
   tickets: ["subject", "content", "hs_pipeline", "hs_pipeline_stage", "hs_ticket_priority", "createdate"],
-  tasks: ["hs_task_subject", "hs_task_body", "hs_task_status", "hs_task_priority", "hs_timestamp"],
+  tasks: ["hs_task_subject", "hs_task_body", "hs_task_status", "hs_task_priority", "hs_timestamp", "hubspot_owner_id"],
   calls: [
     "hs_call_title", "hs_call_disposition", "hs_call_body", "hs_timestamp", "hs_createdate", "hs_call_direction",
     "hs_call_status", "hs_call_duration", "hs_call_to_number", "hs_call_from_number", "hs_call_recording_url", "hubspot_owner_id",
@@ -48,6 +48,8 @@ const VERIFY_TTL_MS = 10 * 60 * 1000;
 
 export const TASK_STATUSES = ["NOT_STARTED", "IN_PROGRESS", "WAITING", "COMPLETED", "DEFERRED"] as const;
 export type TaskStatus = (typeof TASK_STATUSES)[number];
+export const TASK_TYPES = ["CALL", "EMAIL", "TODO"] as const;
+export type TaskType = (typeof TASK_TYPES)[number];
 
 export interface OptionInput {
   label: string;
@@ -246,6 +248,23 @@ export class Service {
     return { tag: portalTag(p), count: props.length, properties: props, ...(dispositionNote ? { note: dispositionNote } : {}) };
   }
 
+  /** People records and tasks can be assigned to, and the portal's default owner if it has one. */
+  async listOwners(key: string) {
+    const { p, hs } = await this.open(key);
+    const owners: any[] = [];
+    let after: string | undefined;
+    do {
+      const r = await hs.owners(after);
+      owners.push(...r.results);
+      after = r.paging?.next?.after;
+    } while (after);
+    return {
+      tag: portalTag(p),
+      defaultOwnerId: p.defaultOwnerId ?? null,
+      owners: owners.map((o) => ({ ownerId: String(o.id), name: [o.firstName, o.lastName].filter(Boolean).join(" "), email: o.email })),
+    };
+  }
+
   async listPipelines(key: string, objectType: "deals" | "tickets") {
     const { p, hs } = await this.open(key);
     const r = await hs.pipelines(objectType);
@@ -299,7 +318,10 @@ export class Service {
 
   // ─── writes ────────────────────────────────────────────────────────────────
 
-  /** Find-or-create. Existing contacts/companies are returned untouched — never overwritten. */
+  /**
+   * Find-or-create. Existing contacts/companies are returned untouched — never overwritten.
+   * New records get the portal's default owner unless hubspot_owner_id is given.
+   */
   createRecord(key: string, confirm: string | undefined, objectType: WriteType, properties: Record<string, string>, ctx: Ctx = {}) {
     return this.write(key, confirm, "create_record", ctx, async ({ p, v, hs }) => {
       assertNotBlocked(p, [properties.email, properties.domain, properties.website]);
@@ -315,7 +337,8 @@ export class Service {
       }
       if (objectType === "deals" && !properties.dealname) throw new GuardrailError('Creating a deal requires "dealname".');
       if (objectType === "tickets" && !properties.subject) throw new GuardrailError('Creating a ticket requires "subject".');
-      const r = await hs.create(objectType, properties);
+      const owner: Record<string, string> = p.defaultOwnerId && !("hubspot_owner_id" in properties) ? { hubspot_owner_id: p.defaultOwnerId } : {};
+      const r = await hs.create(objectType, { ...properties, ...owner });
       return { created: true, record: this.shape(v, objectType, r), objectType, recordId: String(r.id) };
     });
   }
@@ -346,27 +369,48 @@ export class Service {
   createTask(
     key: string,
     confirm: string | undefined,
-    t: { subject: string; body?: string; dueDate: string; priority?: "LOW" | "MEDIUM" | "HIGH"; relatedType?: AssocType; relatedId?: string },
+    t: { subject: string; body?: string; dueDate: string; priority?: "LOW" | "MEDIUM" | "HIGH"; taskType?: TaskType; ownerId?: string; relatedType?: AssocType; relatedId?: string; related?: { type: AssocType; id: string }[] },
     ctx: Ctx = {},
   ) {
     return this.write(key, confirm, "create_task", ctx, async ({ p, v, hs }) => {
       const due = new Date(t.dueDate);
       if (Number.isNaN(due.getTime())) throw new GuardrailError(`"${t.dueDate}" is not a valid date. Use YYYY-MM-DD or an ISO timestamp.`);
       if ((t.relatedType && !t.relatedId) || (!t.relatedType && t.relatedId)) throw new GuardrailError("Give both relatedType and relatedId, or neither.");
-      if (t.relatedType && t.relatedId) await this.assertRecordNotBlocked(hs, p, t.relatedType, t.relatedId);
+      const links = [...(t.relatedType && t.relatedId ? [{ type: t.relatedType, id: t.relatedId }] : []), ...(t.related ?? [])]
+        .filter((l, i, all) => all.findIndex((x) => x.type === l.type && x.id === l.id) === i);
+      // Check every record before creating anything, so a refused link never leaves a stray task.
+      for (const l of links) await this.assertRecordNotBlocked(hs, p, l.type, l.id);
+      if (t.ownerId !== undefined) assertRecordId(t.ownerId);
+      const ownerId = t.ownerId ?? p.defaultOwnerId;
       const task = await hs.create("tasks", {
         hs_task_subject: t.subject,
         ...(t.body ? { hs_task_body: t.body } : {}),
         hs_timestamp: due.toISOString(),
         hs_task_status: "NOT_STARTED",
         hs_task_priority: t.priority ?? "MEDIUM",
-        hs_task_type: "TODO",
+        hs_task_type: t.taskType ?? "TODO",
+        ...(ownerId ? { hubspot_owner_id: ownerId } : {}),
       });
-      if (t.relatedType && t.relatedId) await hs.associateDefault("tasks", String(task.id), t.relatedType, t.relatedId);
+      // The task exists from here on: report a failed link instead of throwing, so a retry doesn't create a duplicate.
+      const linkedTo = [];
+      const linkErrors = [];
+      for (const l of links) {
+        const link = { objectType: l.type, id: l.id, url: this.recordUrl(v, l.type, l.id) };
+        try {
+          await hs.associateDefault("tasks", String(task.id), l.type, l.id);
+          linkedTo.push(link);
+        } catch (e) {
+          linkErrors.push({ ...link, error: (e as Error).message });
+        }
+      }
       return {
         taskId: String(task.id),
         due: due.toISOString(),
-        relatedTo: t.relatedType ? { objectType: t.relatedType, id: t.relatedId, url: this.recordUrl(v, t.relatedType, t.relatedId!) } : null,
+        taskType: t.taskType ?? "TODO",
+        ownerId: ownerId ?? null,
+        relatedTo: linkedTo[0] ?? null,
+        linkedTo,
+        ...(linkErrors.length ? { warning: "The task was created, but some links failed. Do not create it again.", linkErrors } : {}),
         objectType: "tasks",
         recordId: String(task.id),
       };
@@ -427,15 +471,15 @@ export class Service {
   }
 
   /**
-   * Changes a task's subject, notes, due date, status or priority. Only the
-   * fields given change. Refused when the task is linked to a blocked contact
+   * Changes a task's subject, notes, due date, status, priority or owner. Only
+   * the fields given change. Refused when the task is linked to a blocked contact
    * or company, like the other writes.
    */
   updateTask(
     key: string,
     confirm: string | undefined,
     id: string,
-    t: { subject?: string; body?: string; dueDate?: string; status?: TaskStatus; priority?: "LOW" | "MEDIUM" | "HIGH" },
+    t: { subject?: string; body?: string; dueDate?: string; status?: TaskStatus; priority?: "LOW" | "MEDIUM" | "HIGH"; ownerId?: string },
     ctx: Ctx = {},
   ) {
     return this.write(key, confirm, "update_task", ctx, async ({ p, hs }) => {
@@ -452,7 +496,11 @@ export class Service {
       }
       if (t.status !== undefined) props.hs_task_status = t.status;
       if (t.priority !== undefined) props.hs_task_priority = t.priority;
-      if (!Object.keys(props).length) throw new GuardrailError("Nothing to change: give subject, body, dueDate, status or priority.");
+      if (t.ownerId !== undefined) {
+        assertRecordId(t.ownerId);
+        props.hubspot_owner_id = t.ownerId;
+      }
+      if (!Object.keys(props).length) throw new GuardrailError("Nothing to change: give subject, body, dueDate, status, priority or ownerId.");
 
       const before = await this.requireRecord(hs, p, "tasks", id, Object.keys(props));
       for (const type of ["contacts", "companies"] as const) {
